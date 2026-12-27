@@ -1,10 +1,13 @@
 library dashboard_home_page;
 
+import 'package:nipaplay/models/media_library_scope.dart';
+
 import 'package:nipaplay/widgets/page_activity_mixin.dart';
 import 'package:nipaplay/widgets/scroll_edge_builder.dart';
 import 'dart:ui';
 import 'dart:math' as math;
 import 'dart:async';
+import 'package:nipaplay/widgets/dandanplay_login_required_view.dart';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:convert';
@@ -67,6 +70,7 @@ import 'package:nipaplay/utils/media_source_utils.dart';
 import 'package:nipaplay/app/app_page_ids.dart';
 import 'package:nipaplay/app/app_display_surface.dart';
 import 'package:nipaplay/app/app_display_surface_scope.dart';
+import 'package:nipaplay/app/app_size_class_scope.dart';
 import 'package:nipaplay/app/unified_home_components.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nipaplay/services/server_history_sync_service.dart';
@@ -226,6 +230,7 @@ class _DashboardHomePageState extends State<DashboardHomePage>
   final Map<String, TrendingBangumiResult> _trendingResults = {};
   final Set<String> _trendingLoadingKeys = {};
   String? _trendingError;
+  bool _trendingLoginRequired = false;
   ScrollController? _trendingScrollController;
 
   void _updateTrendingState(VoidCallback update) => setState(update);

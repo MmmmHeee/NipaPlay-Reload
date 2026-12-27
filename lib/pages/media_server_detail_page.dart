@@ -1,3 +1,4 @@
+import 'package:nipaplay/models/media_library_scope.dart';
 import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
@@ -622,6 +623,14 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
     }
   }
 
+  WatchHistoryItem _movieHistoryItem() => switch (_mediaDetail) {
+        JellyfinMediaItemDetail detail =>
+          JellyfinMovieInfo.fromDetail(detail).toWatchHistoryItem(),
+        EmbyMediaItemDetail detail =>
+          EmbyMovieInfo.fromDetail(detail).toWatchHistoryItem(),
+        _ => throw StateError('无法获取电影详情'),
+      };
+
   Future<void> _playMovie() async {
     if (_mediaDetail == null || !_isMovie) return;
     if (_isDetailAutoMatching) {
@@ -630,7 +639,7 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
     }
 
     if (context.read<SettingsProvider>().skipDanmakuMatching) {
-      Navigator.of(context).pop(_mediaDetail!.toWatchHistoryItem());
+      Navigator.of(context).pop(_movieHistoryItem());
       return;
     }
 
@@ -638,45 +647,15 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
       final playableItem =
           await _runDetailAutoMatchTask<WatchHistoryItem?>(() async {
         if (widget.serverType == MediaServerType.jellyfin) {
-          final movieInfo = JellyfinMovieInfo(
-            id: _mediaDetail!.id,
-            name: _mediaDetail!.name,
-            overview: _mediaDetail!.overview,
-            originalTitle: _mediaDetail!.originalTitle,
-            imagePrimaryTag: _mediaDetail!.imagePrimaryTag,
-            imageBackdropTag: _mediaDetail!.imageBackdropTag,
-            productionYear: _mediaDetail!.productionYear,
-            dateAdded: _mediaDetail!.dateAdded,
-            premiereDate: _mediaDetail!.premiereDate,
-            communityRating: _mediaDetail!.communityRating,
-            genres: _mediaDetail!.genres,
-            officialRating: _mediaDetail!.officialRating,
-            cast: _mediaDetail!.cast,
-            directors: _mediaDetail!.directors,
-            runTimeTicks: _mediaDetail!.runTimeTicks,
-            studio: _mediaDetail!.seriesStudio,
+          final movieInfo = JellyfinMovieInfo.fromDetail(
+            _mediaDetail as JellyfinMediaItemDetail,
           );
           return JellyfinDandanplayMatcher.instance
               .createPlayableHistoryItemFromMovie(context, movieInfo);
         }
 
-        final movieInfo = EmbyMovieInfo(
-          id: _mediaDetail!.id,
-          name: _mediaDetail!.name,
-          overview: _mediaDetail!.overview,
-          originalTitle: _mediaDetail!.originalTitle,
-          imagePrimaryTag: _mediaDetail!.imagePrimaryTag,
-          imageBackdropTag: _mediaDetail!.imageBackdropTag,
-          productionYear: _mediaDetail!.productionYear,
-          dateAdded: _mediaDetail!.dateAdded,
-          premiereDate: _mediaDetail!.premiereDate,
-          communityRating: _mediaDetail!.communityRating,
-          genres: _mediaDetail!.genres,
-          officialRating: _mediaDetail!.officialRating,
-          cast: _mediaDetail!.cast,
-          directors: _mediaDetail!.directors,
-          runTimeTicks: _mediaDetail!.runTimeTicks,
-          studio: _mediaDetail!.seriesStudio,
+        final movieInfo = EmbyMovieInfo.fromDetail(
+          _mediaDetail as EmbyMediaItemDetail,
         );
         return EmbyDandanplayMatcher.instance
             .createPlayableHistoryItemFromMovie(context, movieInfo);
@@ -685,7 +664,7 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
       if (playableItem == null) {
         if (!_detailAutoMatchCancelled && mounted) {
           BlurSnackBar.show(context, '未能找到匹配的弹幕信息，但仍可播放。');
-          final basicItem = _mediaDetail!.toWatchHistoryItem();
+          final basicItem = _movieHistoryItem();
           Navigator.of(context).pop(basicItem);
         }
         return;
@@ -1047,6 +1026,9 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
                       imageUrl: posterUrl,
                       fit: BoxFit.cover,
                       loadMode: CachedImageLoadMode.hybrid,
+                      // 海报 URL 为 700 宽；限制解码尺寸避免电视上整图解码。
+                      memCacheWidth: 700,
+                      memCacheHeight: 1050,
                     ),
             ),
           ),
@@ -1343,6 +1325,9 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
                       ? CachedNetworkImageWidget(
                           imageUrl: episodeImageUrl,
                           fit: BoxFit.cover,
+                          // 剧集缩略图 URL 为 300 宽；限制解码尺寸，
+                          // 避免网格里每张缩略图都按原始分辨率解码。
+                          memCacheWidth: 300,
                         )
                       : ColoredBox(
                           color: _largeScreenChipColor,
@@ -1914,6 +1899,10 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
       final selected = await EpisodeFileSelectionService.select(
         context,
         PlayableItem(
+          mediaLibraryScope: MediaLibraryScope(
+              widget.serverType == MediaServerType.jellyfin
+                  ? MediaLibraryScopeKind.jellyfin
+                  : MediaLibraryScopeKind.emby),
           videoPath: playableHistoryItem.filePath,
           historyItem: playableHistoryItem,
           animeId: playableHistoryItem.animeId,
@@ -1936,8 +1925,8 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
       }
       playableHistoryItem = selected.historyItem ?? playableHistoryItem;
 
-      final startPositionMs = playableHistoryItem.lastPosition > 0
-          ? playableHistoryItem.lastPosition
+      final startPositionMs = playableHistoryItem.resumePosition > 0
+          ? playableHistoryItem.resumePosition
           : null;
 
       if (playableHistoryItem.filePath.startsWith('emby://')) {
@@ -2011,6 +2000,10 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
         Provider.of<SettingsProvider>(context, listen: false);
     if (settingsProvider.useExternalPlayer) {
       final playableItem = PlayableItem(
+        mediaLibraryScope: MediaLibraryScope(
+            widget.serverType == MediaServerType.jellyfin
+                ? MediaLibraryScopeKind.jellyfin
+                : MediaLibraryScopeKind.emby),
         videoPath: historyItem.filePath,
         title: historyItem.animeName,
         subtitle: historyItem.episodeTitle,
@@ -2050,6 +2043,10 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
         try {
           await videoPlayerState.initializePlayer(
             historyItem.filePath,
+            mediaLibraryScope: MediaLibraryScope(
+                widget.serverType == MediaServerType.jellyfin
+                    ? MediaLibraryScopeKind.jellyfin
+                    : MediaLibraryScopeKind.emby),
             historyItem: historyItem,
             playbackSession: playbackSession,
             episodeFileSelectionHandled: true,
@@ -2069,6 +2066,10 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
         await initializeEmbyPlayerAttempt(
           initialize: () => videoPlayerState.initializePlayer(
             historyItem.filePath,
+            mediaLibraryScope: MediaLibraryScope(
+                widget.serverType == MediaServerType.jellyfin
+                    ? MediaLibraryScopeKind.jellyfin
+                    : MediaLibraryScopeKind.emby),
             historyItem: historyItem,
             playbackSession: playbackSession,
             embyTrackSelection: embyTrackSelection,

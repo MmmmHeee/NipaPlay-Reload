@@ -582,11 +582,14 @@ class ErikaPlayerAdapter
   ErikaPlayerAdapter({
     PlayerErikaAndroidOutputMode androidOutputMode =
         PlayerErikaAndroidOutputMode.sdr,
-  }) : _player = ErikaPlayer(
+  })  : _androidOutputMode = androidOutputMode,
+        _player = ErikaPlayer(
           outputMode: _resolveNativeOutputMode(androidOutputMode),
-        ) {
-    if (_isSupported) {
-      _eventSubscription = _player.events.listen(
+        );
+
+  void _listenForEvents() {
+    if (_isSupported && !_disposed) {
+      _eventSubscription ??= _player.events.listen(
         _handleEvent,
         onError: (Object error, StackTrace stackTrace) {
           debugPrint('ErikaPlayerAdapter event error: $error');
@@ -595,6 +598,7 @@ class ErikaPlayerAdapter
     }
   }
 
+  final PlayerErikaAndroidOutputMode _androidOutputMode;
   final ErikaPlayer _player;
   final ValueNotifier<bool> _buffering = ValueNotifier<bool>(false);
 
@@ -761,7 +765,7 @@ class ErikaPlayerAdapter
   set volume(double value) {
     _volume = value.clamp(0.0, 1.0).toDouble();
     if (_isSupported) {
-      unawaited(_player.setVolume(_volume));
+      _dispatchCommand('set volume', () => _player.setVolume(_volume));
     }
   }
 
@@ -783,25 +787,27 @@ class ErikaPlayerAdapter
     }
     switch (value) {
       case PlayerPlaybackState.playing:
-        _dispatchStateCommand('play', playDirectly);
+        _dispatchCommand('play', playDirectly);
         break;
       case PlayerPlaybackState.paused:
-        _dispatchStateCommand('pause', pauseDirectly);
+        _dispatchCommand('pause', pauseDirectly);
         break;
       case PlayerPlaybackState.stopped:
         _state = PlayerPlaybackState.stopped;
         _lastPositionMs = 0;
-        _dispatchStateCommand('stop', _player.stop);
+        _dispatchCommand('stop', _player.stop);
         break;
     }
   }
 
-  void _dispatchStateCommand(
+  void _dispatchCommand(
     String operation,
     Future<void> Function() command,
   ) {
+    if (_disposed) return;
     unawaited(
       command().catchError((Object error, StackTrace stackTrace) {
+        if (_disposed) return;
         final message = '$operation failed: $error';
         _lastNativeError = message;
         debugPrint('[Erika] $message');
@@ -828,6 +834,7 @@ class ErikaPlayerAdapter
 
   @override
   set activeSubtitleTracks(List<int> value) {
+    if (_disposed) return;
     _activeSubtitleTracks = List<int>.from(value);
     _subtitleTrace(
       'activeSubtitleTracks set value=$value '
@@ -862,6 +869,7 @@ class ErikaPlayerAdapter
 
   @override
   set activeAudioTracks(List<int> value) {
+    if (_disposed) return;
     _activeAudioTracks = List<int>.from(value);
     if (!_isSupported) {
       return;
@@ -869,13 +877,15 @@ class ErikaPlayerAdapter
     // Empty selection falls back to the first real audio track.
     if (value.isEmpty) {
       if (_audioTrackInfos.isNotEmpty) {
-        unawaited(_player.selectAudioTrack(_audioTrackInfos.first.id));
+        _dispatchCommand('select audio track',
+            () => _player.selectAudioTrack(_audioTrackInfos.first.id));
       }
       return;
     }
     final index = value.first;
     if (index >= 0 && index < _audioTrackInfos.length) {
-      unawaited(_player.selectAudioTrack(_audioTrackInfos[index].id));
+      _dispatchCommand('select audio track',
+          () => _player.selectAudioTrack(_audioTrackInfos[index].id));
     }
   }
 
@@ -903,6 +913,7 @@ class ErikaPlayerAdapter
 
   @override
   void setMedia(String path, PlayerMediaType type) {
+    if (_disposed) return;
     if (type == PlayerMediaType.subtitle) {
       _subtitleTrace('setMedia subtitle path=${_describeSubtitlePath(path)}');
       _setExternalSubtitle(path);
@@ -910,6 +921,7 @@ class ErikaPlayerAdapter
     }
     if (type == PlayerMediaType.video || type == PlayerMediaType.unknown) {
       _subtitleTrace('setMedia video path=$path clears external tracks');
+      if (path.isNotEmpty) _listenForEvents();
       _media = path;
       _lastPositionMs = 0;
       _lastPositionUpdate = DateTime.now();
@@ -930,14 +942,19 @@ class ErikaPlayerAdapter
   @override
   Future<void> prepare() async {
     _ensureSupported();
-    if (_media.isEmpty) {
-      return;
+    if (_disposed || _media.isEmpty) return;
+    try {
+      await _player.ensureCreated();
+      if (_disposed || _media.isEmpty) return;
+      await _player.open(
+        _media,
+        httpHeaders: _userAgent.isEmpty ? null : {'User-Agent': _userAgent},
+      );
+    } catch (_) {
+      if (_disposed) return;
+      rethrow;
     }
-    await _player.ensureCreated();
-    await _player.open(
-      _media,
-      httpHeaders: _userAgent.isEmpty ? null : {'User-Agent': _userAgent},
-    );
+    if (_disposed) return;
     _subtitleTrace('prepare open complete media=$_media');
     _state = PlayerPlaybackState.paused;
   }
@@ -947,6 +964,7 @@ class ErikaPlayerAdapter
     unawaited(
       seekAndWait(position: position).catchError(
         (Object error, StackTrace stackTrace) {
+          if (_disposed) return;
           _lastNativeError = 'seek failed: $error';
           debugPrint('[Erika] seek failed: $error');
         },
@@ -956,12 +974,26 @@ class ErikaPlayerAdapter
 
   @override
   Future<void> seekAndWait({required int position}) async {
+    if (_disposed) return;
     final clamped = position < 0 ? 0 : position;
     _lastPositionMs = clamped;
     _lastPositionUpdate = DateTime.now();
     _pendingSeekTargetMs = clamped;
     _seekFenceUntil = DateTime.now().add(const Duration(milliseconds: 1500));
-    await _player.seek(Duration(milliseconds: clamped));
+    try {
+      await _player.seek(Duration(milliseconds: clamped));
+    } catch (_) {
+      if (!_disposed) rethrow;
+    }
+  }
+
+  /// Erika 0.3.8 identifies callbacks by player ID and has no media unload.
+  /// Retire this ID on exit. A fresh adapter first subscribes when given media.
+  /// The original dispose future retains ownership of pending native teardown.
+  ErikaPlayerAdapter retireMediaAfterExit() {
+    if (!_disposed && _eventSubscription == null) return this;
+    dispose();
+    return ErikaPlayerAdapter(androidOutputMode: _androidOutputMode);
   }
 
   @override
@@ -999,16 +1031,23 @@ class ErikaPlayerAdapter
   Future<void> _finishDispose(
     StreamSubscription<ErikaPlayerEvent>? eventSubscription,
   ) async {
-    try {
-      await eventSubscription?.cancel();
-    } finally {
-      await _player.dispose();
-    }
+    // Disposal also interrupts a pending cold open on hosts that support it.
+    // The adapter already ignores events; cancelling its stream may settle later.
+    final unsubscribe = eventSubscription?.cancel();
+    await Future.wait([
+      _player.dispose(),
+      if (unsubscribe != null)
+        unsubscribe.catchError((Object error) {
+          // events is an async generator; its initial ensureCreated can race
+          // teardown. Native dispose also closes the player's event controller.
+          debugPrint('Erika: closing event subscription: $error');
+        }),
+    ]);
   }
 
   @override
   Future<PlayerFrame?> snapshot({int width = 0, int height = 0}) async {
-    if (!_isSupported) {
+    if (_disposed || !_isSupported) {
       return null;
     }
     try {
@@ -1018,7 +1057,7 @@ class ErikaPlayerAdapter
         width: captureWidth,
         height: captureHeight,
       );
-      if (bytes == null || bytes.isEmpty) {
+      if (_disposed || bytes == null || bytes.isEmpty) {
         return null;
       }
       if (captureWidth != null && captureHeight != null) {
@@ -1073,7 +1112,78 @@ class ErikaPlayerAdapter
             }),
           );
         }
+      case final style when _subtitleStyleKeys.contains(style):
+        // NipaPlay sets the subtitle style one mpv property at a time; Erika
+        // takes it whole, once per batch.
+        if (_subtitleStyleQueued) return;
+        _subtitleStyleQueued = true;
+        scheduleMicrotask(() {
+          _subtitleStyleQueued = false;
+          unawaited(_applySubtitleStyle());
+        });
     }
+  }
+
+  /// The mpv subtitle properties NipaPlay sets on a kernel that draws the
+  /// subtitles itself, which Erika takes as one `setSubtitleStyle`. It has no
+  /// subtitle position (`sub-pos`) nor a shadow colour, and liberika 0.2.1 no
+  /// subtitle delay.
+  static const _subtitleStyleKeys = {
+    'sub-color',
+    'sub-border-color',
+    'sub-opacity',
+    'sub-border-size',
+    'sub-shadow-offset',
+    'sub-bold',
+    'sub-italic',
+    'sub-align-x',
+    'sub-align-y',
+    'sub-margin-x',
+    'sub-margin-y',
+    'sub-font',
+    'sub-fonts-dir',
+    'sub-ass-override',
+  };
+  bool _subtitleStyleQueued = false;
+
+  Future<void> _applySubtitleStyle() async {
+    if (!_isSupported || _disposed) return;
+    final force = _properties['sub-ass-override'] == 'force';
+    final fontFile = await _subtitleFontFile(
+        force ? _properties['sub-font'] ?? '' : '',
+        _properties['sub-fonts-dir'] ?? '');
+    if (_disposed) return;
+    final style = erikaSubtitleStyleFromMpv(_properties, fontFile: fontFile);
+    try {
+      await _player.setSubtitleStyle(
+        primaryColorRgba: style['primaryColorRgba'] as int?,
+        outlineColorRgba: style['outlineColorRgba'] as int?,
+        outlineWidth: style['outlineWidth'] as double?,
+        shadowDepth: style['shadowDepth'] as double?,
+        bold: style['bold'] as bool?,
+        italic: style['italic'] as bool?,
+        alignment: style['alignment'] as int?,
+        marginLeft: style['marginLeft'] as int?,
+        marginRight: style['marginRight'] as int?,
+        marginVertical: style['marginVertical'] as int?,
+        fontFamily: style['fontFamily'] as String?,
+        fontFilePath: style['fontFilePath'] as String?,
+        overrideMask: style['overrideMask'] as int?,
+      );
+    } catch (error) {
+      debugPrint('Erika: set subtitle style failed: $error');
+    }
+  }
+
+  /// [font]'s file in [dir], when the custom fonts folder has one by that
+  /// name.
+  static Future<String?> _subtitleFontFile(String font, String dir) async {
+    if (font.isEmpty || dir.isEmpty) return null;
+    for (final ext in const ['ttf', 'otf', 'ttc']) {
+      final file = File('$dir${Platform.pathSeparator}$font.$ext');
+      if (await file.exists()) return file.path;
+    }
+    return null;
   }
 
   @override
@@ -1091,24 +1201,33 @@ class ErikaPlayerAdapter
 
   @override
   Future<void> playDirectly() async {
+    if (_disposed) return;
     _ensureSupported();
-    await _player.ensureCreated();
-    await _player.play();
+    try {
+      await _player.ensureCreated();
+      if (_disposed) return;
+      await _player.play();
+    } catch (_) {
+      if (_disposed) return;
+      rethrow;
+    }
+    if (_disposed) return;
     _state = PlayerPlaybackState.playing;
     _lastPositionUpdate = DateTime.now();
   }
 
   @override
   Future<void> pauseDirectly() async {
+    if (_disposed) return;
     _ensureSupported();
-    if (_state != PlayerPlaybackState.playing) {
-      return;
-    }
-    await _player.ensureCreated();
-    _lastPositionMs = position;
+    if (_state != PlayerPlaybackState.playing) return;
     try {
+      await _player.ensureCreated();
+      if (_disposed) return;
+      _lastPositionMs = position;
       await _player.pause();
     } catch (error) {
+      if (_disposed) return;
       if (_state == PlayerPlaybackState.stopped) {
         debugPrint(
             '[Erika] pause ignored after native playback stopped: $error');
@@ -1116,15 +1235,22 @@ class ErikaPlayerAdapter
       }
       rethrow;
     }
+    if (_disposed) return;
     _state = PlayerPlaybackState.paused;
     _lastPositionUpdate = DateTime.now();
   }
 
   @override
   void setPlaybackRate(double rate) {
+    // Settle elapsed playback at the old rate before changing the slope.
+    // Otherwise releasing a long press recalculates that same interval at
+    // normal speed and moves the displayed position (and relative seeks) back.
+    _lastPositionMs = position;
+    _lastPositionUpdate = DateTime.now();
     _playbackRate = rate <= 0 ? 1.0 : rate;
     if (_isSupported) {
-      unawaited(_player.setPlaybackRate(_playbackRate));
+      _dispatchCommand('set playback rate',
+          () => _player.setPlaybackRate(_playbackRate));
     }
   }
 
@@ -1235,9 +1361,34 @@ class ErikaPlayerAdapter
     }
   }
 
+  // Neural modes remain hidden on Android/OHOS pending phone performance
+  // validation. FSR 1.0 is available there without a neural network.
+  static bool get supportsNeuralUpscaler =>
+      _isSupported && defaultTargetPlatform != TargetPlatform.android && !_isHarmonyOS;
+
+  static List<PlayerUpscalerMode> get availableUpscalerModes {
+    final apple = defaultTargetPlatform == TargetPlatform.macOS ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+    final desktop = defaultTargetPlatform == TargetPlatform.macOS ||
+        defaultTargetPlatform == TargetPlatform.windows ||
+        (defaultTargetPlatform == TargetPlatform.linux && !_isHarmonyOS);
+    return PlayerUpscalerMode.values.where((mode) {
+      if (mode == PlayerUpscalerMode.off) return true;
+      if (!_isSupported) return false;
+      if (mode == PlayerUpscalerMode.erikaFsr1) return true;
+      if (mode == PlayerUpscalerMode.erikaPlatformVideo) {
+        return apple || defaultTargetPlatform == TargetPlatform.windows;
+      }
+      if (mode == PlayerUpscalerMode.erikaMetalFxSpatial) return apple;
+      if (mode == PlayerUpscalerMode.erikaArtCnnR8F64) return desktop;
+      return supportsNeuralUpscaler;
+    }).toList(growable: false);
+  }
+
   bool get supportsUpscaler => _isSupported;
 
   Future<void> setUpscaler(PlayerUpscalerMode mode) async {
+    if (!availableUpscalerModes.contains(mode)) return;
     _lastUpscalerStatus = PlayerUpscalerStatus(
       requestedMode: mode,
       activeBackend: mode == PlayerUpscalerMode.off
@@ -1256,6 +1407,20 @@ class ErikaPlayerAdapter
       debugPrint('Erika: set upscaler failed: $error');
     }
   }
+
+  Future<void> loadUpscalerModelFile(String path) async {
+    if (defaultTargetPlatform == TargetPlatform.linux && !_isHarmonyOS) {
+      final response = await _player.invokeJson('loadUpscalerModelFile', {'path': path});
+      if (response['ok'] != true) {
+        throw StateError('${response['error'] ?? response['status']}');
+      }
+    } else {
+      await _player.loadUpscalerModel(await File(path).readAsBytes(),
+          name: path.split(RegExp(r'[/\\]')).last);
+    }
+  }
+
+  Future<void> clearUpscalerModel() => _player.clearUpscalerModel();
 
   Future<PlayerUpscalerStatus> getUpscalerStatus() async {
     if (!_isSupported) {
@@ -1563,48 +1728,15 @@ class ErikaPlayerAdapter
     };
   }
 
-  ErikaUpscalerMode _toNativeUpscalerMode(PlayerUpscalerMode mode) {
-    switch (mode) {
-      case PlayerUpscalerMode.erikaArtCnnC4F16:
-        return ErikaUpscalerMode.artCnnC4F16;
-      case PlayerUpscalerMode.erikaArtCnnC4F32:
-        return ErikaUpscalerMode.artCnnC4F32;
-      case PlayerUpscalerMode.erikaArtCnnC4F16Ds:
-        return ErikaUpscalerMode.artCnnC4F16Ds;
-      case PlayerUpscalerMode.off:
-        return ErikaUpscalerMode.off;
-    }
-  }
+  ErikaUpscalerMode _toNativeUpscalerMode(PlayerUpscalerMode mode) =>
+      ErikaUpscalerMode.values.byName(mode.nativeName);
 
-  PlayerUpscalerMode _fromNativeUpscalerMode(ErikaUpscalerMode mode) {
-    switch (mode) {
-      case ErikaUpscalerMode.artCnnC4F16:
-        return PlayerUpscalerMode.erikaArtCnnC4F16;
-      case ErikaUpscalerMode.artCnnC4F32:
-        return PlayerUpscalerMode.erikaArtCnnC4F32;
-      case ErikaUpscalerMode.artCnnC4F16Ds:
-        return PlayerUpscalerMode.erikaArtCnnC4F16Ds;
-      case ErikaUpscalerMode.off:
-        return PlayerUpscalerMode.off;
-    }
-  }
+  PlayerUpscalerMode _fromNativeUpscalerMode(ErikaUpscalerMode mode) =>
+      PlayerUpscalerMode.values.firstWhere((value) => value.nativeName == mode.name);
 
   PlayerUpscalerBackendStatus _fromNativeUpscalerBackend(
     ErikaUpscalerBackendStatus status,
-  ) {
-    switch (status) {
-      case ErikaUpscalerBackendStatus.off:
-        return PlayerUpscalerBackendStatus.off;
-      case ErikaUpscalerBackendStatus.inactive:
-        return PlayerUpscalerBackendStatus.inactive;
-      case ErikaUpscalerBackendStatus.building:
-        return PlayerUpscalerBackendStatus.building;
-      case ErikaUpscalerBackendStatus.scalar:
-        return PlayerUpscalerBackendStatus.scalar;
-      case ErikaUpscalerBackendStatus.simdgroupMatrix:
-        return PlayerUpscalerBackendStatus.simdgroupMatrix;
-    }
-  }
+  ) => PlayerUpscalerBackendStatus.values.byName(status.name);
 
   PlayerUpscalerStatus _convertUpscalerStatus(ErikaUpscalerStatus status) {
     return PlayerUpscalerStatus(
@@ -1648,6 +1780,9 @@ class ErikaPlayerAdapter
       final decoderName = switch (decoder.activeBackend) {
         'cuda' => 'CUDA / NVDEC',
         'vaapi' => 'VA-API',
+        'videotoolbox' => 'VideoToolbox',
+        'd3d11va' => 'D3D11VA',
+        'mediacodec' => 'MediaCodec',
         'software' => 'FFmpeg (software)',
         final backend => backend,
       };
@@ -1742,18 +1877,22 @@ class ErikaPlayerAdapter
         duration: event.duration.inMilliseconds,
       );
     }
+    // The video's parameters follow its track list; they give the size of
+    // tracks that state none, and stand alone only until the list arrives.
     if (event.video.width > 0 && event.video.height > 0) {
       updatedInfo = updatedInfo.copyWith(
-        video: <PlayerVideoStreamInfo>[
-          PlayerVideoStreamInfo(
-            codec: PlayerVideoCodecParams(
-              width: event.video.width,
-              height: event.video.height,
-              name: 'Erika Video',
-            ),
-            codecName: 'unknown',
-          ),
-        ],
+        video: _videoTrackInfos.isEmpty
+            ? <PlayerVideoStreamInfo>[
+                PlayerVideoStreamInfo(
+                  codec: PlayerVideoCodecParams(
+                    width: event.video.width,
+                    height: event.video.height,
+                    name: 'Erika Video',
+                  ),
+                  codecName: 'unknown',
+                ),
+              ]
+            : _videoStreams(event.video.width, event.video.height),
       );
     }
     // Erika emits the full descriptor list (with native ids, titles and the
@@ -1779,21 +1918,7 @@ class ErikaPlayerAdapter
       updatedInfo = updatedInfo.copyWith(
         video: videoInfos.isEmpty
             ? null
-            : <PlayerVideoStreamInfo>[
-                for (var i = 0; i < videoInfos.length; i++)
-                  PlayerVideoStreamInfo(
-                    codec: PlayerVideoCodecParams(
-                      width: videoInfos[i].width > 0
-                          ? videoInfos[i].width
-                          : event.video.width,
-                      height: videoInfos[i].height > 0
-                          ? videoInfos[i].height
-                          : event.video.height,
-                      name: _formatErikaVideoCodecParams(videoInfos[i]),
-                    ),
-                    codecName: videoInfos[i].codec ?? 'unknown',
-                  ),
-              ],
+            : _videoStreams(event.video.width, event.video.height),
         audio: <PlayerAudioStreamInfo>[
           for (var i = 0; i < audioInfos.length; i++)
             PlayerAudioStreamInfo(
@@ -1804,6 +1929,7 @@ class ErikaPlayerAdapter
                 sampleRate: audioInfos[i].sampleRate > 0
                     ? audioInfos[i].sampleRate
                     : null,
+                bitRate: audioInfos[i].bitRate,
               ),
               title: audioInfos[i].title ?? 'Audio ${i + 1}',
               language: audioInfos[i].language,
@@ -1854,12 +1980,26 @@ class ErikaPlayerAdapter
         : 'Erika 播放失败：${details.join('；')}';
   }
 
+  List<PlayerVideoStreamInfo> _videoStreams(int width, int height) => [
+        for (final track in _videoTrackInfos)
+          PlayerVideoStreamInfo(
+            codec: PlayerVideoCodecParams(
+              width: track.width > 0 ? track.width : width,
+              height: track.height > 0 ? track.height : height,
+              name: _formatErikaVideoCodecParams(track),
+            ),
+            codecName: track.codec ?? 'unknown',
+          ),
+      ];
+
   static String _formatErikaVideoCodecParams(ErikaTrackInfo track) {
     final parts = <String>[
       if (track.codec != null) 'codec: ${track.codec}',
       if (track.profile != null) 'profile: ${track.profile}',
       if (track.level > 0) 'level: ${track.level}',
+      if (track.bitRate != null) 'bitRate: ${track.bitRate}',
       if (track.width > 0 && track.height > 0) '${track.width}x${track.height}',
+      if (track.framesPerSecond case final fps?) '${fps}fps',
       if (track.pixelFormat != null) 'format: ${track.pixelFormat}',
     ];
     return parts.isEmpty ? 'Erika Video' : parts.join(', ');
@@ -1883,6 +2023,8 @@ class ErikaPlayerAdapter
       if (track.sampleFormat != null) 'sampleFormat': track.sampleFormat,
       if (track.profile != null) 'profile': track.profile,
       if (track.level > 0) 'level': track.level,
+      if (track.bitRate != null) 'bitRate': track.bitRate,
+      if (track.framesPerSecond case final fps?) 'frameRate': fps,
     };
   }
 
@@ -1920,4 +2062,52 @@ class ErikaPlayerAdapter
       );
     }
   }
+}
+
+/// What Erika's `setSubtitleStyle` takes from the mpv subtitle properties
+/// NipaPlay sets, by argument name: colours `#RRGGBB` with `sub-opacity`
+/// (0–255) as their alpha, mpv alignment as the ASS numpad, the font only in
+/// the custom style (`sub-ass-override=force`, which also pushes the style
+/// onto ASS dialogue), as [fontFile] when the fonts folder holds it.
+@visibleForTesting
+Map<String, Object?> erikaSubtitleStyleFromMpv(Map<String, String> p,
+    {String? fontFile}) {
+  int? rgb(String? value) => value == null
+      ? null
+      : int.tryParse(value.replaceFirst('#', ''), radix: 16);
+  int? whole(String? value) => value == null ? null : int.tryParse(value);
+  double? number(String? value) =>
+      value == null ? null : double.tryParse(value);
+  bool? yes(String? value) => value == null ? null : value == 'yes';
+  final alpha = (whole(p['sub-opacity']) ?? 255).clamp(0, 255);
+  final color = rgb(p['sub-color']);
+  final border = rgb(p['sub-border-color']);
+  final row = switch (p['sub-align-y']) {
+    'top' => 6,
+    'center' => 3,
+    _ => 0,
+  };
+  final column = switch (p['sub-align-x']) {
+    'left' => 1,
+    'right' => 3,
+    _ => 2,
+  };
+  final force = p['sub-ass-override'] == 'force';
+  final font = force ? p['sub-font'] ?? '' : '';
+  final marginX = whole(p['sub-margin-x']);
+  return {
+    'primaryColorRgba': color == null ? null : (color << 8) | alpha,
+    'outlineColorRgba': border == null ? null : (border << 8) | alpha,
+    'outlineWidth': number(p['sub-border-size']),
+    'shadowDepth': number(p['sub-shadow-offset']),
+    'bold': yes(p['sub-bold']),
+    'italic': yes(p['sub-italic']),
+    'alignment': row + column,
+    'marginLeft': marginX,
+    'marginRight': marginX,
+    'marginVertical': whole(p['sub-margin-y']),
+    'fontFamily': fontFile == null ? font : '',
+    'fontFilePath': fontFile ?? '',
+    'overrideMask': force ? kErikaSubtitleOverrideAll : 0,
+  };
 }

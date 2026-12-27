@@ -1,5 +1,6 @@
 // Export all necessary enums, data models, and the abstract interface
 export './player_enums.dart' show PlayerPlaybackState, PlayerMediaType;
+export './playback_ready_gate.dart';
 export './player_data_models.dart';
 export './abstract_player.dart'
     show
@@ -112,6 +113,21 @@ class Player implements core_player.AsyncExternalSubtitlePlayer {
   set activeSubtitleTracks(List<int> value) =>
       _delegate.activeSubtitleTracks = value;
 
+  /// Media Kit confirms its requested subtitle asynchronously via mpv.
+  Listenable? get subtitleTrackChanges {
+    final delegate = _delegate;
+    return delegate is MediaKitPlayerAdapter
+        ? delegate.subtitleTrackChanges
+        : null;
+  }
+
+  Future<void> removeNativeSubtitleSidecar(String id) async {
+    final delegate = _delegate;
+    if (delegate is MediaKitPlayerAdapter) {
+      await delegate.removeNativeSubtitleSidecar(id);
+    }
+  }
+
   List<int> get activeAudioTracks => _delegate.activeAudioTracks;
   set activeAudioTracks(List<int> value) => _delegate.activeAudioTracks = value;
 
@@ -164,6 +180,20 @@ class Player implements core_player.AsyncExternalSubtitlePlayer {
   }
 
   Future<void> prepare() => _delegate.prepare();
+
+  /// An Erika event identifies its player, not the media on that player. On
+  /// exit, retire that ID so queued callbacks cannot reach the next media.
+  /// Native disposal is tracked by disposeAsync(), even when open is pending.
+  Player resetAfterMediaExit({bool switchingKernel = false}) {
+    final delegate = _delegate;
+    if (!switchingKernel && delegate is ErikaPlayerAdapter) {
+      final next = delegate.retireMediaAfterExit();
+      if (!identical(next, delegate)) return Player._internal(next);
+    } else if (state != PlaybackState.stopped) {
+      state = PlaybackState.stopped;
+    }
+    return this;
+  }
 
   bool get supportsMediaLoadReadiness =>
       _delegate is core_player.MediaLoadAwarePlayer;
@@ -511,6 +541,24 @@ class Player implements core_player.AsyncExternalSubtitlePlayer {
     return getDetailedMediaInfo();
   }
 
+  /// 读取底层内核的实时属性（绕过适配器的本地缓存 getProperty）。
+  /// 用于需要逐帧新鲜值的场景，如 sub-text（内嵌字幕整块移动模式的
+  /// 文本源）。不支持的内核返回 null。
+  Future<String?> getLiveProperty(String name) async {
+    try {
+      final dyn = _delegate as dynamic;
+      final f = dyn.getLiveProperty(name);
+      if (f is Future) {
+        return await f as String?;
+      }
+    } on NoSuchMethodError {
+      return null;
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
   bool get supportsUpscaler {
     try {
       final value = (_delegate as dynamic).supportsUpscaler;
@@ -527,6 +575,14 @@ class Player implements core_player.AsyncExternalSubtitlePlayer {
         await result;
       }
     } catch (_) {}
+  }
+
+  Future<void> loadUpscalerModelFile(String path) async {
+    await (_delegate as dynamic).loadUpscalerModelFile(path);
+  }
+
+  Future<void> clearUpscalerModel() async {
+    await (_delegate as dynamic).clearUpscalerModel();
   }
 
   Future<PlayerUpscalerStatus?> getUpscalerStatus() async {

@@ -516,6 +516,7 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
     BuildContext context,
     int trackIndex, {
     bool persistEmbyPreference = true,
+    bool clearExternal = false,
   }) async {
     try {
       if (!mounted) return false; // Add mounted check
@@ -536,58 +537,12 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
         MediaServerMenuSurface.nipaplaySubtitle,
         isEmby,
         () async {
-          // SRT 走 App 叠层渲染，与内嵌轨道可共存：只清理 ASS/SSA 类外部字幕
-          final activeExternal = videoState.getActiveExternalSubtitlePath();
-          final activeIsSrt = activeExternal != null &&
-              p.extension(activeExternal).toLowerCase() == '.srt';
-          if (!activeIsSrt) {
-            // 禁用外部字幕 (如果之前有外部 ASS 字幕激活)
-            videoState.setExternalSubtitle(
-                ""); // Clears external subtitle path in manager
-
-            // 将所有外部字幕设为非激活 (UI state for external subtitles list)
-            for (var subtitle in _externalSubtitles) {
-              subtitle['isActive'] = false;
-            }
-          }
-
-          // 如果指定了轨道索引，切换到该内嵌字幕
-          if (trackIndex >= 0) {
-            // 核心：告诉播放器切换到指定的内嵌字幕轨道索引
-            // Note: `activeSubtitleTracks` in `MediaKitPlayerAdapter` expects an index
-            // that corresponds to its `_mediaInfo.subtitle` list.
-            videoState.player.activeSubtitleTracks = [trackIndex];
-            debugPrint(
-                '_SubtitleTracksMenu: Switched to embedded subtitle, player instructed with mediaInfo index: $trackIndex');
-
-            // 不需要在此处手动更新SubtitleManager的title/language或调用updateDanmakuTrackInfo。
-            // MediaKitPlayerAdapter监听到播放器轨道变化后，会更新其_mediaInfo，
-            // 进而触发SubtitleManager通过Player实例的mediaInfo更新其_subtitleTrackInfo。
-            // UI应该响应SubtitleManager通过ChangeNotifier发出的更新。
+          if (clearExternal) {
+            await videoState.disableAllSubtitles();
           } else {
-            // 关闭字幕 (trackIndex is -1 or invalid)
-            videoState.player.activeSubtitleTracks =
-                []; // Tell player to use "no" subtitle
-            debugPrint(
-                '_SubtitleTracksMenu: Turned off subtitles, player instructed.');
-
-            // 清除所有字幕轨道信息 (这部分可能需要审视，是否真的需要清除所有"Danmaku"信息)
-            // videoState.clearDanmakuTrackInfo(); // Commenting out for now, as it might be too broad.
-
-            // 明确清除外部字幕的手动设置标记 (这应该由SubtitleManager内部逻辑处理)
-            // videoState.updateDanmakuTrackInfo('external_subtitle', {
-            //   'isActive': false,
-            //   'isManualSet': false
-            // });
+            await videoState.selectEmbeddedSubtitleTrack(trackIndex);
           }
-
-          if (mounted) {
-            setState(
-                () {}); // UI update for external list, and potentially for embedded list selection state
-          }
-
-          // 保存设置 (主要是保存外部字幕列表的状态，例如哪个是激活的)
-          await _saveExternalSubtitles(videoState.currentVideoPath ?? '');
+          if (mounted) setState(() {});
           didApply = true;
 
           // 通知字幕轨道变化 (This might be redundant if player events drive everything)
@@ -621,8 +576,8 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
 
     // 如果当前字幕是激活的，取消挂载（只卸外部字幕，内嵌轨保持原状；
     // SRT 走叠层不动内嵌，ASS/SSA 才清内核轨）
-    if (subtitleInfo['isActive'] == true) {
-      final filePath = subtitleInfo['path'] as String;
+    final filePath = subtitleInfo['path'] as String;
+    if (videoState.activeExternalSubtitlePaths.contains(filePath)) {
       await videoState.removeExternalSubtitle(filePath);
       subtitleInfo['isActive'] = false;
     }
@@ -819,6 +774,16 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
                 const SizedBox(height: 16),
               ],
 
+              if (videoState.hasActiveSubtitles)
+                BlurButton(
+                  icon: Icons.subtitles_off_outlined,
+                  text: '关闭所有字幕',
+                  onTap: () => _switchToEmbeddedSubtitle(context, -1,
+                      clearExternal: true),
+                  expandHorizontally: true,
+                  borderRadius: BorderRadius.zero,
+                ),
+
               // 外部字幕列表
               if (_externalSubtitles.isNotEmpty) ...[
                 Align(
@@ -979,18 +944,7 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
                       .key; // This is the original index from player.mediaInfo.subtitle
                   final track = entry.value;
 
-                  // Determine if this track is active.
-                  // Active state is based on player's active tracks and no external subtitle being active.
-                  final bool hasActiveExternal =
-                      _externalSubtitles.any((s) => s['isActive'] == true);
-                  // SRT/VTT 走叠层渲染不占内核字幕轨，与内嵌轨可共存：
-                  // 只有 ASS/SSA 类（占内核轨的）外部字幕才阻止内嵌轨道勾选。
-                  final activeExt = videoState.getActiveExternalSubtitlePath();
-                  final blockByExternal = hasActiveExternal &&
-                      !(activeExt != null &&
-                          (p.extension(activeExt).toLowerCase() == '.srt' ||
-                              p.extension(activeExt).toLowerCase() == '.vtt'));
-                  final isActive = !blockByExternal &&
+                  final isActive = !videoState.hasActiveNativeExternalSubtitle &&
                       videoState.player.activeSubtitleTracks.contains(index);
 
                   // --- Get Title and Language from SubtitleManager ---
@@ -1025,14 +979,12 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
                     child: InkWell(
                       onTap: () async {
                         if (isActive) {
-                          // 关闭字幕
                           final switched =
                               await _switchToEmbeddedSubtitle(context, -1);
                           if (switched && context.mounted) {
-                            BlurSnackBar.show(context, '已关闭字幕');
+                            BlurSnackBar.show(context, '已关闭内嵌字幕');
                           }
                         } else {
-                          // 先确保禁用外部字幕
                           final switched =
                               await _switchToEmbeddedSubtitle(context, index);
                           if (switched && context.mounted) {

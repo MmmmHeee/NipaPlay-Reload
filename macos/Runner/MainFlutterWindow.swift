@@ -1509,6 +1509,9 @@ class MainFlutterWindow: NSWindow {
   private var nipaplayFlutterEngine: FlutterEngine?
 
   override func awakeFromNib() {
+    // main.dart normally restores opacity after first rasterization or its timeout.
+    alphaValue = 0
+
     // macOS must enter multiview mode before its first FlutterViewController
     // is attached. The Dart-side window fork then reuses this same engine.
     let flutterEngine = FlutterEngine(
@@ -1533,10 +1536,23 @@ class MainFlutterWindow: NSWindow {
       nibName: nil,
       bundle: nil
     )
-    if Self.shouldUseTransparentFlutterSurface() {
-      self.isOpaque = false
-      self.backgroundColor = NSColor.clear
-      flutterViewController.backgroundColor = NSColor.clear
+    // window_manager's title-bar setter also makes the window non-opaque.
+    titleVisibility = .hidden
+    titlebarAppearsTransparent = true
+    styleMask.insert(.fullSizeContentView)
+
+    let transparentFlutterSurface = Self.shouldUseTransparentFlutterSurface()
+    let environment = ProcessInfo.processInfo.environment
+    let transparentWindow = transparentFlutterSurface &&
+      (environment["NIPAPLAY_MACOS_HDR_TRANSPARENT_FLUTTER"] == "1" ||
+       environment["NIPAPLAY_MACOS_HDR_VIDEO_ONLY"] == "1")
+    isOpaque = !transparentWindow
+    if transparentWindow {
+      backgroundColor = .clear
+    }
+    if transparentFlutterSurface {
+      // The native video underlay is inside this window.
+      flutterViewController.backgroundColor = .clear
     }
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
@@ -1571,7 +1587,15 @@ class MainFlutterWindow: NSWindow {
     )
 
     RegisterGeneratedPlugins(registry: flutterViewController)
-    
+
+    // desktop_drop installs a window-sized DropTarget into `vc.view`, which in
+    // this multiview engine is FlutterViewWrapper - the parent of FlutterView.
+    // Any AppKit view above a SwiftUI platform view swallows its clicks (even
+    // when hitTest returns nil), so the drop target is parked below FlutterView
+    // where it still receives file drags: AppKit resolves drop destinations
+    // from the registered dragged types rather than from hit testing.
+    parkDesktopDropTargetBelowFlutterView(flutterViewController)
+
     // 注册自定义安全书签插件
     SecurityBookmarkPlugin.register(with: flutterViewController.registrar(forPlugin: "SecurityBookmarkPlugin"))
     PasswordInputModePlugin.register(with: flutterViewController.registrar(forPlugin: "PasswordInputModePlugin"))
@@ -1580,6 +1604,36 @@ class MainFlutterWindow: NSWindow {
     MacOSNativeVideoPlugin.register(with: flutterViewController.registrar(forPlugin: "MacOSNativeVideoPlugin"))
 
     super.awakeFromNib()
+
+    // Dart may fail before it reaches windowManager.show().
+    DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(5)) { [weak self] in
+      guard let self, self.alphaValue == 0 else { return }
+      self.alphaValue = 1
+      if !self.isVisible {
+        self.makeKeyAndOrderFront(nil)
+      }
+    }
+  }
+
+  /// Keeps desktop_drop's full-window overlay from blocking platform views.
+  /// Remove once desktop_drop is upgraded past 0.6.1: 0.9.0 ships a different
+  /// macOS drop target, and the multiview wrapper layout must be rechecked.
+  private func parkDesktopDropTargetBelowFlutterView(
+    _ controller: FlutterViewController
+  ) {
+    guard let dropTargetClass = NSClassFromString("desktop_drop.DropTarget") else {
+      return
+    }
+    let root = controller.view
+    guard let flutterView = root.subviews.first(where: {
+      NSStringFromClass(type(of: $0)) == "FlutterView"
+    }) else {
+      return
+    }
+    for target in root.subviews where target.isKind(of: dropTargetClass) {
+      target.removeFromSuperview()
+      root.addSubview(target, positioned: .below, relativeTo: flutterView)
+    }
   }
 
   private static func shouldUseTransparentFlutterSurface() -> Bool {

@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       architectures:
-        description: 'JSON array of package architectures (include universal for the macOS 14 gate)'
+        description: 'JSON array of package architectures (include universal for the macOS 15 gate)'
         type: string
         default: '["universal", "arm64", "x86_64"]'
       unsigned:
@@ -43,7 +43,7 @@ permissions:
 jobs:
   prepare:
     name: Prepare macOS Dependencies
-    runs-on: macos-26
+    runs-on: xcode-27
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       artifact-name: ${{ steps.metadata.outputs.artifact-name }}
@@ -295,7 +295,7 @@ jobs:
   build:
     name: Build macOS Packages (${{ matrix.architecture }})
     needs: prepare
-    runs-on: macos-26
+    runs-on: xcode-27
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -408,7 +408,7 @@ jobs:
           if-no-files-found: warn
 
   compatibility:
-    name: Run packaged app on macOS 14
+    name: Run packaged app on macOS 15
     needs: build
     uses: ./.github/workflows/smoke-macos.yml
     with:

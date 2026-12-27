@@ -1,55 +1,6 @@
 part of video_player_state;
 
 extension VideoPlayerStatePreferences on VideoPlayerState {
-  // 设置错误状态
-  void _setError(String error) {
-    //debugPrint('视频播放错误: $error');
-    _error = error;
-    _status = PlayerStatus.error;
-
-    // 添加错误消息
-    _statusMessages = ['播放出错，正在尝试恢复...'];
-    _notifyListeners();
-
-    // 尝试恢复播放
-    _tryRecoverFromError();
-  }
-
-  Future<void> _tryRecoverFromError() async {
-    try {
-      // 使用屏幕方向管理器重置屏幕方向
-      if (globals.isMobilePlatform) {
-        await ScreenOrientationManager.instance.resetOrientation();
-      }
-
-      // 重置播放器状态
-      if (player.state != PlaybackState.stopped) {
-        player.state = PlaybackState.stopped;
-      }
-
-      // 如果有当前视频路径，尝试重新初始化
-      if (_currentVideoPath != null) {
-        final path = _currentVideoPath!;
-        final actualUrl = _currentActualPlayUrl;
-        _currentVideoPath = null; // 清空路径，避免重复初始化
-        _danmakuOverlayKey = 'idle'; // 临时重置弹幕覆盖层key
-        await Future.delayed(const Duration(seconds: 1)); // 等待一秒
-        await initializePlayer(
-          path,
-          actualPlayUrl: actualUrl,
-          playbackDetailContext: _playbackDetailContext,
-          resetManualDanmakuOffset: false,
-          episodeFileSelectionHandled: true,
-        );
-      } else {
-        _setStatus(PlayerStatus.idle, message: '请重新选择视频');
-      }
-    } catch (e) {
-      //debugPrint('恢复播放失败: $e');
-      _setStatus(PlayerStatus.idle, message: '播放器恢复失败，请重新选择视频');
-    }
-  }
-
   // 加载最小化进度条设置
   Future<void> _loadMinimalProgressBarSettings() async {
     final prefs = await SharedPreferences.getInstance();
@@ -347,11 +298,8 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     await prefs.setDouble(SettingsKeys.danmakuOpacity, opacity);
   }
 
-  // 获取映射后的弹幕不透明度
-  double get mappedDanmakuOpacity {
-    // 使用平方函数进行映射，使低值区域变化更平缓
-    return danmakuOpacity * danmakuOpacity;
-  }
+  // 交给 Flutter 弹幕渲染器的不透明度，与 Erika 原生弹幕、ASS 导出一致，直接取设置值（线性）
+  double get mappedDanmakuOpacity => danmakuOpacity;
 
   // 加载弹幕可见性
   Future<void> _loadDanmakuVisible() async {
@@ -911,6 +859,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
 
   Future<void> _loadErikaUpscalerMode() async {
     final prefs = await SharedPreferences.getInstance();
+    _erikaUpscalerModelPath = prefs.getString('erika_upscaler_model_path') ?? '';
     final stored = prefs.getInt(_erikaUpscalerModeKey);
     final resolved = stored != null &&
             stored >= 0 &&
@@ -927,6 +876,9 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
   }
 
   Future<void> setErikaUpscalerMode(PlayerUpscalerMode mode) async {
+    if (mode == PlayerUpscalerMode.erikaCustom && _erikaUpscalerModelPath.isEmpty) {
+      throw StateError('请先导入 Erika 自定义超分模型');
+    }
     if (_erikaUpscalerMode == mode) {
       await applyErikaUpscalerModeToCurrentPlayer();
       return;
@@ -947,7 +899,39 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     if (_isDisposed || !player.supportsUpscaler) {
       return;
     }
+    if (_erikaUpscalerMode == PlayerUpscalerMode.erikaCustom) {
+      if (_erikaUpscalerModelPath.isEmpty) {
+        throw StateError('请先导入 Erika 自定义超分模型');
+      }
+      await player.loadUpscalerModelFile(_erikaUpscalerModelPath);
+    }
     await player.setUpscaler(_erikaUpscalerMode);
+  }
+
+  Future<void> setErikaUpscalerModelPath(String path) async {
+    var stored = '';
+    if (path.isNotEmpty) {
+      // Own the imported bytes so picker permissions and temporary files do
+      // not make the setting disappear after relaunch (including iOS).
+      final bytes = await File(path).readAsBytes();
+      if (bytes.isEmpty) throw ArgumentError('超分模型文件为空');
+      final root = await StorageService.getAppStorageDirectory();
+      final target = File(p.join(root.path, 'erika_models',
+          '${sha256.convert(bytes)}${p.extension(path)}'));
+      await target.parent.create(recursive: true);
+      if (!await target.exists()) await target.writeAsBytes(bytes, flush: true);
+      stored = target.path;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('erika_upscaler_model_path', stored);
+    _erikaUpscalerModelPath = stored;
+    if (stored.isEmpty && _erikaUpscalerMode == PlayerUpscalerMode.erikaCustom) {
+      await setErikaUpscalerMode(PlayerUpscalerMode.off);
+      if (player.supportsUpscaler) await player.clearUpscalerModel();
+    } else {
+      await applyErikaUpscalerModeToCurrentPlayer();
+    }
+    _notifyListeners();
   }
 
   bool _supportsErikaUpscalerForCurrentPlayer() {
@@ -1905,6 +1889,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
             VideoPlayerState.defaultSubtitleScale);
     _srtSubtitleDelaySeconds = prefs.getDouble(_srtSubtitleDelayKey) ??
         VideoPlayerState.defaultSubtitleDelaySeconds;
+    _subtitleManager.srtDelaySeconds = _srtSubtitleDelaySeconds;
     _subtitleDelaySeconds = prefs.getDouble(_subtitleDelayKey) ??
         VideoPlayerState.defaultSubtitleDelaySeconds;
     _subtitlePosition = _clampSubtitlePosition(
@@ -1921,6 +1906,9 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
         VideoPlayerState.defaultSubtitleMarginX;
     _subtitleMarginY = prefs.getDouble(_subtitleMarginYKey) ??
         VideoPlayerState.defaultSubtitleMarginY;
+    // 内嵌字幕整块移动模式（双语不重叠）：跨会话记忆。
+    _embeddedSubtitleOverlayMode =
+        prefs.getBool(_embeddedSubtitleOverlayModeKey) ?? false;
     _subtitleOpacity = _clampSubtitleOpacity(
       prefs.getDouble(_subtitleOpacityKey) ??
           VideoPlayerState.defaultSubtitleOpacity,
@@ -1986,6 +1974,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     final clamped = _resolveSubtitleDelaySecondsForCurrentVideo(seconds);
     if (_srtSubtitleDelaySeconds == clamped) return;
     _srtSubtitleDelaySeconds = clamped;
+    _subtitleManager.srtDelaySeconds = clamped;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_srtSubtitleDelayKey, clamped);
     _notifyListeners();
@@ -2525,7 +2514,9 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     return null;
   }
 
-  Future<void> applySubtitleStylePreference() async {
+  Future<void> applySubtitleStylePreference({
+    bool preloadErikaStyle = false,
+  }) async {
     if (kIsWeb || _isDisposed) return;
     // 叠层字幕(SRT/VTT)样式在 Flutter UI 层，不设内核属性（sub-margin-x 限制0~300，拖拽负值报错/卡热切换）；
         // 但混挂内核轨 ASS 时仍需继续设置 sub-pos/sub-delay 等，否则位置滑块/延迟对内核字幕不生效。
@@ -2533,17 +2524,19 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
         final hasKernelExternalSubtitle = activeExternalSubtitlePaths
             .any((p) => !externalSubtitleRenderedInApp(p));
         final hasEmbeddedSubtitleActive = player.activeSubtitleTracks.isNotEmpty;
-        if (!hasKernelExternalSubtitle &&
+        // A fresh Erika player stores style even when its first episode has
+        // no subtitles or the native track list has not arrived yet.
+        if (!preloadErikaStyle &&
+            !hasKernelExternalSubtitle &&
             !hasEmbeddedSubtitleActive) {
           return;
         }
     try {
       final playerKernelName = player.getPlayerKernelName();
-      if (playerKernelName == 'Erika') {
-        player.setProperty('sub-scale', _subtitleScale.toStringAsFixed(2));
-        return;
-      }
-      if (playerKernelName != 'Media Kit' && playerKernelName != 'MDK') {
+      // Erika 取同一组 mpv 字幕属性，由它的适配器合成一次 setSubtitleStyle。
+      if (playerKernelName != 'Media Kit' &&
+          playerKernelName != 'MDK' &&
+          playerKernelName != 'Erika') {
               return;
             }
             // mdk 属性名是 subtitle.scale（sub-scale 是 mpv 的）——之前用错
@@ -2929,6 +2922,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
       await initializePlayer(
         path,
         historyItem: history,
+        mediaLibraryScope: _playbackDetailContext?.mediaLibraryScope,
         resetManualDanmakuOffset: false,
         episodeFileSelectionHandled: true,
       );
@@ -2993,6 +2987,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
         await initializePlayer(
           path,
           historyItem: history,
+          mediaLibraryScope: _playbackDetailContext?.mediaLibraryScope,
           resetManualDanmakuOffset: false,
           episodeFileSelectionHandled: true,
         );

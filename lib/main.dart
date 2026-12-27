@@ -1,3 +1,4 @@
+import 'package:nipaplay/themes/nipaplay/widgets/apple_native_media_control.dart';
 import 'package:nipaplay/utils/performance_trace.dart';
 import 'package:nipaplay/services/remote_control_access_guard_service.dart';
 import 'package:nipaplay/services/password_input_mode_service.dart';
@@ -57,7 +58,6 @@ import 'package:nipaplay/providers/ui_theme_provider.dart';
 import 'package:nipaplay/providers/remote_access_settings_provider.dart';
 import 'package:nipaplay/providers/jellyfin_transcode_provider.dart';
 import 'package:nipaplay/providers/emby_transcode_provider.dart';
-import 'package:nipaplay/providers/labs_settings_provider.dart';
 import 'package:nipaplay/plugins/plugin_service.dart';
 import 'package:nipaplay/src/rust/api/startup_commands.dart'
     as startup_commands;
@@ -104,6 +104,7 @@ import 'package:nipaplay/models/watch_history_database.dart';
 import 'package:nipaplay/services/http_client_initializer.dart';
 import 'package:nipaplay/services/large_screen_ui_sfx_service.dart';
 import 'package:nipaplay/services/server_connectivity_service.dart';
+import 'package:nipaplay/services/media_library_reachability_service.dart';
 import 'package:nipaplay/providers/bottom_bar_provider.dart';
 import 'package:nipaplay/models/anime_detail_display_mode.dart';
 import 'package:nipaplay/models/background_image_render_mode.dart';
@@ -197,6 +198,7 @@ void main(List<String> args) async {
   _installFrameTimingTrace();
   await ensureLinuxSystemFontLoaded();
   await globals.initializeStartupDeviceProfile();
+  await AppleNativeMediaControl.initialize();
   if (globals.isPhone) {
     await LiquidGlassWidgets.initialize();
   }
@@ -539,6 +541,9 @@ void main(List<String> args) async {
       }));
       if (!kIsWeb) {
         unawaited(_runDeferredStartupTask(
+            'media-library-reachability',
+            MediaLibraryReachabilityService.instance.checkAll));
+        unawaited(_runDeferredStartupTask(
             'sync', AutoSyncService.instance.initialize));
         unawaited(_runDeferredStartupTask(
             'danmaku-cache', DanmakuCacheManager.clearExpiredCache));
@@ -585,12 +590,13 @@ void main(List<String> args) async {
       final startupPosition =
           await DesktopStartupWindowPreferences.loadPosition();
       final startupSize = await DesktopStartupWindowPreferences.loadSize();
-      final transparentWindowBackground = Platform
-              .environment['NIPAPLAY_DISABLE_WINDOWS_TRANSPARENT_BACKGROUND'] !=
-          '1';
+      // The macOS runner manages transparency for native video underlays.
+      final transparentWindowBackground = !Platform.isMacOS &&
+          Platform.environment['NIPAPLAY_DISABLE_WINDOWS_TRANSPARENT_BACKGROUND'] !=
+              '1';
       WindowOptions windowOptions = WindowOptions(
         skipTaskbar: false,
-        titleBarStyle: TitleBarStyle.hidden,
+        titleBarStyle: Platform.isMacOS ? null : TitleBarStyle.hidden,
         backgroundColor:
             transparentWindowBackground ? Colors.transparent : null,
         title: "NipaPlay",
@@ -609,6 +615,13 @@ void main(List<String> args) async {
         }
         await windowManager.show();
         await windowManager.focus();
+        if (Platform.isMacOS) {
+          await WidgetsBinding.instance.waitUntilFirstFrameRasterized.timeout(
+            const Duration(seconds: 2),
+            onTimeout: () {},
+          );
+          await windowManager.setOpacity(1);
+        }
       });
     }
 
@@ -642,7 +655,6 @@ void main(List<String> args) async {
             ChangeNotifierProvider(create: (_) => DeveloperOptionsProvider()),
             ChangeNotifierProvider(create: (_) => AppearanceSettingsProvider()),
             ChangeNotifierProvider(create: (_) => DownloaderSettingsProvider()),
-            ChangeNotifierProvider(create: (_) => LabsSettingsProvider()),
             ChangeNotifierProvider(
                 create: (_) => RemoteAccessSettingsProvider()),
             ChangeNotifierProvider(create: (_) => PluginService()),
@@ -980,6 +992,7 @@ class _NipaPlayAppState extends State<NipaPlayApp> with WidgetsBindingObserver {
       return;
     }
     try {
+      await windowManager.setSkipTaskbar(false);
       final isMinimized = await windowManager.isMinimized();
       if (isMinimized) {
         await windowManager.restore();
@@ -1296,7 +1309,6 @@ class MainPageState extends State<MainPage>
   PluginService? _pluginService;
 
   // 用于热键管理
-  bool _hotkeysAreRegistered = false;
   VideoPlayerState? _videoPlayerState;
   AppearanceSettingsProvider? _appearanceSettingsProvider;
 
@@ -1348,31 +1360,14 @@ class MainPageState extends State<MainPage>
       return;
     }
 
+    // 快捷键作用域：正在播放且当前位于播放页，或播放器已拆离到独立窗口。
+    // HotkeyService 内部以此为唯一注册依据，作用域之外一律不注册热键，
+    // 避免快捷键按键在首页等非播放页面被吞。
     final bool shouldBeRegistered = videoState.hasVideo &&
         (_selectedPageId == AppPageIds.video ||
             DesktopPlayerWindowService.instance.isPlayerDetached);
 
-    //debugPrint('[HotkeyManager] 最终判断: shouldBeRegistered=$shouldBeRegistered, currentlyRegistered=$_hotkeysAreRegistered');
-
-    if (shouldBeRegistered && !_hotkeysAreRegistered) {
-      //debugPrint('[HotkeyManager] 开始注册热键...');
-      HotkeyService().registerHotkeys().then((_) {
-        _hotkeysAreRegistered = true;
-        //debugPrint('[HotkeyManager] 热键注册完成');
-      }).catchError((e) {
-        //debugPrint('[HotkeyManager] 热键注册失败: $e');
-      });
-    } else if (!shouldBeRegistered && _hotkeysAreRegistered) {
-      //debugPrint('[HotkeyManager] 开始注销热键...');
-      HotkeyService().unregisterHotkeys().then((_) {
-        _hotkeysAreRegistered = false;
-        //debugPrint('[HotkeyManager] 热键注销完成');
-      }).catchError((e) {
-        //debugPrint('[HotkeyManager] 热键注销失败: $e');
-      });
-    } else {
-      //debugPrint('[HotkeyManager] 无需更改热键状态');
-    }
+    HotkeyService().setPlayerHotkeysAllowed(shouldBeRegistered);
   }
 
   void _onTabChange() {
@@ -1386,8 +1381,21 @@ class MainPageState extends State<MainPage>
     DesktopPlayerWindowService.instance.addListener(_manageHotkeys);
     ExternalPlayerConsoleService.sessionAvailability
         .addListener(_onExternalPlayerConsoleAvailabilityChanged);
+    DandanplayService.loginExpired.addListener(_onDandanplayLoginExpired);
     _initGuideButtonListener();
     _initialize();
+  }
+
+  /// 服务器作废了保存的弹弹play登录：说清楚，并给出重新登录的入口。
+  void _onDandanplayLoginExpired() {
+    if (!mounted) return;
+    BlurSnackBar.show(
+      context,
+      '弹弹play登录已失效，请重新登录',
+      actionText: '去登录',
+      onAction: () => _selectPage(AppPageIds.account),
+      duration: const Duration(seconds: 8),
+    );
   }
 
   /// 监听手柄 Guide 按钮（Xbox 正中间上方按键），
@@ -1689,6 +1697,7 @@ class MainPageState extends State<MainPage>
   void dispose() {
     HotkeyService().setLargeScreenModeActive(false);
     DesktopPlayerWindowService.instance.removeListener(_manageHotkeys);
+    DandanplayService.loginExpired.removeListener(_onDandanplayLoginExpired);
     _tabChangeNotifier
         ?.removeListener(_onTabChangeRequested); // Temporarily remove
     _webdavQuickAccessProvider?.removeListener(_onWebDAVSettingsChanged);

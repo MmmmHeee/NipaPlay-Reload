@@ -961,10 +961,9 @@ class PlayerRemoteControlBridge {
       case 'subtitle.activeTrackIndex':
         final index = _asInt(value, fallback: -1);
         if (index < 0) {
-          state.player.activeSubtitleTracks = [];
-          state.setExternalSubtitle('');
+          await state.disableAllSubtitles();
         } else {
-          state.player.activeSubtitleTracks = [index];
+          await state.selectEmbeddedSubtitleTrack(index);
         }
         return;
       case 'audio.activeTrackIndex':

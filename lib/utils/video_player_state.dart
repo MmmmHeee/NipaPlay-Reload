@@ -1,5 +1,7 @@
 library video_player_state;
 
+import 'package:nipaplay/models/media_library_scope.dart';
+
 export 'video_aspect_geometry.dart' show VideoAspectMode;
 export 'screenshot_encoding.dart' show ScreenshotFormat;
 
@@ -39,6 +41,7 @@ import 'package:path/path.dart' as p;
 
 import 'globals.dart' as globals;
 import 'dart:convert';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:nipaplay/services/dandanplay_service.dart';
 // 带前缀的完整导入：part 文件里的跳过片头逻辑要用 http.get 直接打
 // Bangumi / AniList 的公开接口（无需令牌，走 WebRemoteAccessService 代理）。
@@ -59,6 +62,7 @@ import 'package:nipaplay/services/emby_player_menu_selection.dart';
 import 'package:nipaplay/services/emby_track_application.dart';
 import 'package:nipaplay/services/subtitle_service.dart';
 import 'package:nipaplay/services/webdav_service.dart';
+import 'package:nipaplay/services/remote_proxy_diagnostics.dart';
 import 'package:nipaplay/services/jellyfin_playback_sync_service.dart';
 import 'package:nipaplay/services/emby_playback_sync_service.dart';
 import 'package:nipaplay/services/shared_remote_playback_sync_service.dart';
@@ -71,6 +75,7 @@ import 'package:nipaplay/services/episode_file_selection_service.dart';
 import 'media_info_helper.dart';
 import 'package:nipaplay/services/danmaku_cache_manager.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
+import 'package:nipaplay/utils/playback_resume_policy.dart';
 import 'package:nipaplay/models/jellyfin_transcode_settings.dart';
 import 'package:nipaplay/models/danmaku_auto_load_strategy.dart';
 import 'package:nipaplay/models/media_server_playback.dart';
@@ -311,13 +316,26 @@ class _VideoDimensionSnapshot {
 class VideoPlayerState extends ChangeNotifier implements WindowListener {
   late Player _player;
   ValueListenable<bool>? _playerBuffering;
+  Listenable? _subtitleTrackChanges;
 
   Player get player => _player;
   set player(Player value) {
     _playerBuffering?.removeListener(_onPlayerBufferingChanged);
+    _subtitleTrackChanges?.removeListener(_onPlayerSubtitleTrackChanged);
+    if (!identical(value, _erikaPlayerToConfigure)) {
+      _erikaPlayerToConfigure = null;
+    }
     _player = value;
     _playerBuffering = value.buffering;
     _playerBuffering!.addListener(_onPlayerBufferingChanged);
+    _subtitleTrackChanges = value.subtitleTrackChanges;
+    _subtitleTrackChanges?.addListener(_onPlayerSubtitleTrackChanged);
+  }
+
+  void _onPlayerSubtitleTrackChanged() {
+    if (_isDisposed) return;
+    applyEmbeddedSubtitleOverlayKernelState();
+    _notifyListeners();
   }
 
   bool get isBuffering => player.isBuffering;
@@ -563,7 +581,9 @@ int _exactEndStreak = 0;
       _isCapturingScreenshot && !_screenshotCaptureIncludesSubtitles;
 
   // 添加重置标志，防止在重置过程中更新历史记录
-  bool _isResetting = false;
+  ({int generation, bool switchingKernel})? _pendingPlayerExit;
+  bool get _isResetting => _pendingPlayerExit != null;
+  Player? _erikaPlayerToConfigure;
   final String _lastVideoKey = 'last_video_path';
   final String _lastPositionKey = 'last_video_position';
   final String _videoPositionsKey = 'video_positions';
@@ -665,6 +685,7 @@ int _exactEndStreak = 0;
   bool _doubleResolutionPlaybackEnabled = false;
   final String _erikaUpscalerModeKey = 'erika_upscaler_mode';
   PlayerUpscalerMode _erikaUpscalerMode = PlayerUpscalerMode.off;
+  String _erikaUpscalerModelPath = '';
   final String _crtProfileKey = 'crt_profile';
   CrtProfile _crtProfile = CrtProfile.off;
   List<String> _crtShaderPaths = const <String>[];
@@ -799,6 +820,14 @@ int _exactEndStreak = 0;
   String _subtitleFontName = '';
   String _subtitleFontDir = '';
   SubtitleStyleOverrideMode _subtitleOverrideMode = defaultSubtitleOverrideMode;
+
+  // 内嵌字幕整块移动模式（双语不重叠）：开启后内核只解码不渲染
+  // （sub-visibility=no），App 按 sub-text 轮询取文本整块渲染——位置
+  // 滑块移动整个字幕块（行距永不收拢）、水平边距按屏幕像素生效。
+  bool _embeddedSubtitleOverlayMode = false;
+  final String _embeddedSubtitleOverlayModeKey = 'embedded_subtitle_overlay_mode';
+  String _embeddedSubtitleOverlayText = '';
+  int _lastEmbeddedSubTextPollMs = 0;
 
   // 弹幕轨道显示区域设置
   double _danmakuDisplayArea =
@@ -1019,6 +1048,10 @@ int _exactEndStreak = 0;
     player = Player();
     _ensurePlayerVolumeMatchesPlatformPolicy();
     _subtitleManager = SubtitleManager(player: player);
+    // 菜单挂载/移除外挂 ASS 等入口只经过 SubtitleManager，在这里统一同步
+    // 整块字幕模式的内核开关。
+    _subtitleManager.onExternalSubtitleActivationChanged =
+        () => applyEmbeddedSubtitleOverlayKernelState();
     _audioTrackManager = AudioTrackManager(player: player);
     _decoderManager = DecoderManager(player: player);
     onExternalSubtitleAutoLoaded = _onExternalSubtitleAutoLoaded;
@@ -1686,6 +1719,7 @@ int _exactEndStreak = 0;
   bool get doubleResolutionPlaybackEnabled => _doubleResolutionPlaybackEnabled;
   bool get isDoubleResolutionSupported => _supportsAnime4KForCurrentPlayer();
   PlayerUpscalerMode get erikaUpscalerMode => _erikaUpscalerMode;
+  String get erikaUpscalerModelPath => _erikaUpscalerModelPath;
   bool get isErikaUpscalerSupported => _supportsErikaUpscalerForCurrentPlayer();
   List<String> get anime4kShaderPaths => List.unmodifiable(_anime4kShaderPaths);
   CrtProfile get crtProfile => _crtProfile;
@@ -1889,6 +1923,8 @@ int _exactEndStreak = 0;
     _isDisposed = true;
     _playerBuffering?.removeListener(_onPlayerBufferingChanged);
     _playerBuffering = null;
+    _subtitleTrackChanges?.removeListener(_onPlayerSubtitleTrackChanged);
+    _subtitleTrackChanges = null;
     _cancelDfmStartupGate();
 
     if (_currentVideoPath != null) {
